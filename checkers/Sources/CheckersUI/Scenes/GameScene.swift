@@ -30,6 +30,7 @@ public final class GameScene: BaseScene {
     private var rabbits: RabbitTroupeNode!
     private var wolves: WolfPackNode!
     private var garden: CarrotGardenNode!
+    private var parade: ParadeNode!
     private let statusLabel: TextNode
     private let youBadge: PlayerBadgeNode
     private let cpuBadge: PlayerBadgeNode
@@ -55,6 +56,7 @@ public final class GameScene: BaseScene {
         rabbits.runInterval = nil   // rabbits only run when a wolf nudges them
         wolves = WolfPackNode(board: board, rabbits: rabbits)
         garden = CarrotGardenNode(board: board, rabbits: rabbits)
+        parade = ParadeNode(board: board)
         buildHUD()
         rebuildPieces()
     }
@@ -93,6 +95,7 @@ public final class GameScene: BaseScene {
         rabbits.appear()
         wolves.appear()
         garden.start()
+        parade.start()
         beginTurn()
     }
 

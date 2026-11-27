@@ -1,14 +1,32 @@
 import SceneKit
 import CheckersEngine
 
-/// A cartoon rabbit built from primitives, about one board square tall, with dance routines.
-/// Front faces +z; the origin is between its feet.
+// MARK: - Animation curves shared by the creatures
+
+/// Smoothstep clamped to 0...1.
+func smooth(_ t: CGFloat) -> CGFloat { let c = min(max(t, 0), 1); return c * c * (3 - 2 * c) }
+
+/// 0 → 1 → 0 window: eases in over `[a, a+ramp]` and out over `[b-ramp, b]`.
+func window(_ t: CGFloat, _ a: CGFloat, _ b: CGFloat, ramp: CGFloat = 0.15) -> CGFloat {
+    min(smooth((t - a) / ramp), smooth((b - t) / ramp))
+}
+
+/// Nose twitches in little bursts, like a real rabbit sniffing.
+private func sniff(_ t: CGFloat) -> CGFloat {
+    let burst: CGFloat = t.truncatingRemainder(dividingBy: 2.3) < 1.0 ? 1 : 0.15
+    return abs(sin(t * .pi * 9)) * 0.22 * burst
+}
+
+/// A cartoon rabbit built from primitives that sits, hops and behaves like a real rabbit:
+/// a crouched four-legged "loaf" at rest with big hind feet, side-set eyes and long ears.
+/// Front faces +z; the origin is on the ground under the body.
 public final class RabbitNode: SCNNode {
+    /// Natural rabbit behaviors used as celebrations.
     public enum Dance: CaseIterable {
-        case binky    // happy squashy hops with ears flapping
-        case spin     // hop while twirling
-        case sway     // side-to-side rock, waving paws
-        case wiggle   // fast shimmy, then a spinning jump
+        case binky       // joyful jump with a mid-air twist and kick
+        case circle      // little hops around in a circle
+        case periscope   // sits up on the hind legs and looks around
+        case thump       // thumps a hind foot, then shakes its ears
     }
 
     /// Fur colors: white, cream, brown, grey, dark brown.
@@ -16,19 +34,65 @@ public final class RabbitNode: SCNNode {
         .hex(0xF4F1EC), .hex(0xE9D2B0), .hex(0xB98A63), .hex(0x9FA3AB), .hex(0x7A5E4A),
     ]
 
-    /// Everything that moves during a dance; the node itself keeps position and facing.
-    private let rig = SCNNode()
-    private let leftPaw = SCNNode()
-    private let rightPaw = SCNNode()
-    private let leftEar = SCNNode()
-    private let rightEar = SCNNode()
-    private static let earTilt: CGFloat = 0.18
+    /// Joints that animations drive. Captured by value in action closures (they're node references).
+    struct Parts {
+        let rig: SCNNode        // whole body (lift, yaw, squash)
+        let torso: SCNNode      // front body, pivots at the hips (sit up / lean)
+        let head: SCNNode
+        let nose: SCNNode
+        let earL: SCNNode, earR: SCNNode
+        let frontL: SCNNode, frontR: SCNNode
+        let hindL: SCNNode, hindR: SCNNode
+    }
+
+    /// A full-body pose; unspecified joints stay at rest.
+    struct Pose {
+        var lift: CGFloat = 0, yaw: CGFloat = 0, roll: CGFloat = 0
+        var squash: CGFloat = 0           // + = squashed down, − = stretched
+        var torso: CGFloat = 0            // − = front up (sitting up), + = nose down
+        var headPitch: CGFloat = 0, headYaw: CGFloat = 0, headRoll: CGFloat = 0
+        var earPitch: CGFloat = 0         // − = laid back
+        var earSwivelL: CGFloat = 0, earSwivelR: CGFloat = 0
+        var frontL: CGFloat = 0, frontR: CGFloat = 0   // − = reach forward
+        var hindL: CGFloat = 0, hindR: CGFloat = 0     // + = kick back
+        var nose: CGFloat = 0
+
+        func apply(_ p: Parts) {
+            p.rig.position = SCNVector3(0, lift, 0)
+            p.rig.eulerAngles = SCNVector3(0, yaw, roll)
+            p.rig.scale = SCNVector3(1 + squash * 0.5, 1 - squash, 1 + squash * 0.3)
+            p.torso.eulerAngles = SCNVector3(torso, 0, 0)
+            // Keep the head roughly level when the torso tilts, like a real rabbit does.
+            p.head.eulerAngles = SCNVector3(headPitch - torso * 0.8, headYaw, headRoll)
+            p.nose.scale = SCNVector3(1 + nose, 1 + nose * 0.6, 1)
+            p.earL.eulerAngles = SCNVector3(RabbitNode.earRest.x + earPitch, earSwivelL, RabbitNode.earRest.z)
+            p.earR.eulerAngles = SCNVector3(RabbitNode.earRest.x + earPitch, earSwivelR, -RabbitNode.earRest.z)
+            p.frontL.eulerAngles.x = frontL
+            p.frontR.eulerAngles.x = frontR
+            p.hindL.eulerAngles.x = hindL
+            p.hindR.eulerAngles.x = hindR
+        }
+    }
+
+    fileprivate static let earRest = SCNVector3(-0.25, 0, 0.14)
+
+    let parts: Parts
+    /// Bumped on every new animation so an interrupted one doesn't restart idling late.
+    private var generation = 0
+    /// Random phase so a group of rabbits doesn't idle in lockstep.
+    private let idlePhase = CGFloat.random(in: 0..<8)
 
     public init(fur: PlatformColor = RabbitNode.furColors.randomElement()!) {
+        let rig = SCNNode(), torso = SCNNode(), head = SCNNode(), nose = SCNNode()
+        let earL = SCNNode(), earR = SCNNode(), frontL = SCNNode(), frontR = SCNNode()
+        let hindL = SCNNode(), hindR = SCNNode()
+        parts = Parts(rig: rig, torso: torso, head: head, nose: nose, earL: earL, earR: earR,
+                      frontL: frontL, frontR: frontR, hindL: hindL, hindR: hindR)
         super.init()
         name = "rabbit"
         addChildNode(rig)
         build(fur: fur)
+        Pose().apply(parts)
     }
 
     @available(*, unavailable)
@@ -37,213 +101,263 @@ public final class RabbitNode: SCNNode {
     // MARK: Geometry
 
     private func build(fur: PlatformColor) {
-        let skin = Materials.glossy(fur, shininess: 15)
-        let light = Materials.glossy(fur.lighter(0.55), shininess: 15)
+        let skin = Materials.glossy(fur, shininess: 12)
+        let light = Materials.glossy(fur.lighter(0.55), shininess: 12)
         let pink = Materials.matte(.hex(0xF4A6B8))
         let dark = Materials.glossy(.hex(0x1B1F28), shininess: 90)
-        let white = Materials.glossy(.white, shininess: 60)
+        let white = Materials.glossy(.white, shininess: 40)
+        let p = parts
 
         @discardableResult
-        func part(_ geometry: SCNGeometry, _ material: SCNMaterial, _ pos: SCNVector3,
-                  scale: SCNVector3 = SCNVector3(1, 1, 1), in parent: SCNNode? = nil) -> SCNNode {
-            geometry.materials = [material]
-            let node = SCNNode(geometry: geometry)
-            node.position = pos
-            node.scale = scale
-            (parent ?? rig).addChildNode(node)
-            return node
+        func part(_ g: SCNGeometry, _ m: SCNMaterial, _ pos: SCNVector3, scale: SCNVector3 = SCNVector3(1, 1, 1),
+                  euler: SCNVector3 = SCNVector3Zero, in parent: SCNNode) -> SCNNode {
+            g.materials = [m]
+            let n = SCNNode(geometry: g)
+            n.position = pos; n.scale = scale; n.eulerAngles = euler
+            parent.addChildNode(n)
+            return n
         }
 
-        // Body, belly, tail
-        part(SCNSphere(radius: 0.24), skin, SCNVector3(0, 0.28, 0), scale: SCNVector3(1, 1.1, 1.05))
-        part(SCNSphere(radius: 0.16), light, SCNVector3(0, 0.26, 0.14), scale: SCNVector3(1, 1.1, 0.5))
-        part(SCNSphere(radius: 0.085), white, SCNVector3(0, 0.2, -0.25))
-
-        // Hind feet
+        // Haunches, hind feet and tail stay put when the rabbit sits up.
         for side: CGFloat in [-1, 1] {
-            part(SCNSphere(radius: 0.08), light, SCNVector3(side * 0.13, 0.035, 0.08), scale: SCNVector3(0.9, 0.45, 1.8))
+            part(SCNSphere(radius: 0.12), skin, SCNVector3(side * 0.09, 0.13, -0.1), scale: SCNVector3(0.85, 1, 1.1), in: p.rig)
+        }
+        for (side, hind) in [(CGFloat(-1), p.hindL), (CGFloat(1), p.hindR)] {
+            hind.position = SCNVector3(side * 0.11, 0.1, -0.1)
+            p.rig.addChildNode(hind)
+            // Long rabbit foot lying along the ground.
+            part(SCNSphere(radius: 0.06), light, SCNVector3(0, -0.075, 0.07), scale: SCNVector3(0.75, 0.38, 2.1), in: hind)
+        }
+        part(SCNSphere(radius: 0.07), white, SCNVector3(0, 0.2, -0.23), in: p.rig)
+
+        // Torso pivots at the hips.
+        p.torso.position = SCNVector3(0, 0.12, -0.12)
+        p.rig.addChildNode(p.torso)
+        part(SCNSphere(radius: 0.2), skin, SCNVector3(0, 0.07, 0.12), scale: SCNVector3(0.85, 0.78, 1.15), in: p.torso)
+        part(SCNSphere(radius: 0.12), light, SCNVector3(0, 0.05, 0.27), scale: SCNVector3(0.9, 0.9, 0.7), in: p.torso)
+
+        // Front legs, short and slim (pivot at the shoulder).
+        for (side, front) in [(CGFloat(-1), p.frontL), (CGFloat(1), p.frontR)] {
+            front.position = SCNVector3(side * 0.07, 0.04, 0.3)
+            p.torso.addChildNode(front)
+            part(SCNCapsule(capRadius: 0.032, height: 0.15), skin, SCNVector3(0, -0.07, 0.01), in: front)
+            part(SCNSphere(radius: 0.038), light, SCNVector3(0, -0.14, 0.03), scale: SCNVector3(1, 0.6, 1.4), in: front)
         }
 
-        // Head and face
-        part(SCNSphere(radius: 0.19), skin, SCNVector3(0, 0.6, 0.04))
-        part(SCNSphere(radius: 0.08), light, SCNVector3(0, 0.545, 0.18), scale: SCNVector3(1.35, 0.9, 0.8))
-        part(SCNSphere(radius: 0.026), pink, SCNVector3(0, 0.585, 0.245), scale: SCNVector3(1.3, 0.9, 1))
-        part(SCNBox(width: 0.045, height: 0.045, length: 0.012, chamferRadius: 0.006), white, SCNVector3(0, 0.505, 0.235))
+        // Head (pivot at the neck), with side-set eyes, a twitchy nose and long ears.
+        p.head.position = SCNVector3(0, 0.18, 0.32)
+        p.torso.addChildNode(p.head)
+        part(SCNSphere(radius: 0.12), skin, SCNVector3(0, 0.04, 0.05), scale: SCNVector3(0.95, 0.95, 1.05), in: p.head)
+        part(SCNSphere(radius: 0.06), light, SCNVector3(0, -0.01, 0.14), scale: SCNVector3(1.25, 0.85, 0.8), in: p.head)
+        p.nose.position = SCNVector3(0, 0.015, 0.19)
+        p.head.addChildNode(p.nose)
+        part(SCNSphere(radius: 0.02), pink, SCNVector3Zero, scale: SCNVector3(1.3, 0.9, 1), in: p.nose)
         for side: CGFloat in [-1, 1] {
-            part(SCNSphere(radius: 0.04), dark, SCNVector3(side * 0.085, 0.65, 0.17))
-            part(SCNSphere(radius: 0.012), white, SCNVector3(side * 0.085 + 0.012, 0.665, 0.205))
-            part(SCNSphere(radius: 0.035), pink, SCNVector3(side * 0.13, 0.57, 0.15), scale: SCNVector3(1, 0.6, 0.5))
+            part(SCNSphere(radius: 0.031), dark, SCNVector3(side * 0.088, 0.065, 0.09), in: p.head)
+            part(SCNSphere(radius: 0.01), white, SCNVector3(side * 0.1, 0.08, 0.11), in: p.head)
         }
-
-        // Long ears (pivot at the base so they can flop)
-        for (side, ear) in [(CGFloat(-1), leftEar), (CGFloat(1), rightEar)] {
-            ear.position = SCNVector3(side * 0.075, 0.74, 0.0)
-            ear.eulerAngles.z = -side * Self.earTilt
-            rig.addChildNode(ear)
-            part(SCNCapsule(capRadius: 0.055, height: 0.4), skin, SCNVector3(0, 0.19, 0), scale: SCNVector3(1, 1, 0.55), in: ear)
-            part(SCNCapsule(capRadius: 0.032, height: 0.3), pink, SCNVector3(0, 0.19, 0.022), scale: SCNVector3(1, 1, 0.35), in: ear)
-        }
-
-        // Front paws (pivot at the shoulder)
-        for (side, paw) in [(CGFloat(-1), leftPaw), (CGFloat(1), rightPaw)] {
-            paw.position = SCNVector3(side * 0.15, 0.42, 0.12)
-            paw.eulerAngles.z = side * 0.35
-            rig.addChildNode(paw)
-            part(SCNCapsule(capRadius: 0.045, height: 0.15), skin, SCNVector3(0, -0.06, 0), in: paw)
+        for (side, ear) in [(CGFloat(-1), p.earL), (CGFloat(1), p.earR)] {
+            ear.position = SCNVector3(side * 0.045, 0.13, -0.01)
+            p.head.addChildNode(ear)
+            part(SCNCapsule(capRadius: 0.045, height: 0.3), skin, SCNVector3(0, 0.14, 0), scale: SCNVector3(1, 1, 0.5), in: ear)
+            part(SCNCapsule(capRadius: 0.026, height: 0.22), pink, SCNVector3(0, 0.14, 0.018), scale: SCNVector3(1, 1, 0.35), in: ear)
         }
     }
 
-    // MARK: Dancing
+    // MARK: Animation plumbing
 
-    /// Bumped on every dance so an interrupted dance doesn't restart idling late.
-    private var danceGeneration = 0
-    /// Random phase so a group of rabbits doesn't idle in lockstep.
-    private let idlePhase = CGFloat.random(in: 0..<6)
 
-    /// Calm loop between dances: breathing, glancing around and the odd ear twitch.
-    public func startIdle() {
-        removeAction(forKey: "dance")
-        let lPaw = leftPaw, rPaw = rightPaw, lEar = leftEar, rEar = rightEar, tilt = Self.earTilt
-        let phase = idlePhase
-        let period: CGFloat = 6   // every frequency below divides this, so the loop is seamless
-        let idle = SCNAction.customAction(duration: TimeInterval(period)) { node, elapsed in
-            guard let rig = node.childNodes.first else { return }
-            let t = (elapsed + phase).truncatingRemainder(dividingBy: period)
-            let breath = sin(t * .pi * 2 / 1.5) * 0.025
-            rig.position = SCNVector3(0, 0, 0)
-            rig.eulerAngles = SCNVector3(0, sin(t * .pi * 2 / period) * 0.25, 0)
-            rig.scale = SCNVector3(1 - breath * 0.4, 1 + breath, 1 - breath * 0.4)
-            let twitch: CGFloat = (2.0..<2.3).contains(t) ? sin((t - 2.0) / 0.3 * .pi) * 0.4 : 0
-            let sway = sin(t * .pi * 2 / 2) * 0.05
-            lEar.eulerAngles = SCNVector3(0, 0, tilt + sway + twitch)
-            rEar.eulerAngles = SCNVector3(0, 0, -tilt + sway)
-            lPaw.eulerAngles.z = -0.35
-            rPaw.eulerAngles.z = 0.35
-        }
-        runAction(.repeatForever(idle), forKey: "idle")
-    }
-
-    /// Leans in and munches: quick head bobs, ears wiggling, paws held in. Returns to idle afterwards.
-    public func performEat(duration: TimeInterval = 1.5) {
-        danceGeneration += 1
-        let generation = danceGeneration
+    /// Runs `pose(t)` every frame for `duration` seconds (t in seconds), then idles (unless interrupted).
+    private func animate(_ key: String, duration: TimeInterval, loop: Bool = false,
+                         completion: (() -> Void)? = nil, pose: @escaping (CGFloat) -> Pose) {
+        generation += 1
+        let gen = generation
         removeAction(forKey: "idle")
         removeAction(forKey: "dance")
-        let lPaw = leftPaw, rPaw = rightPaw, lEar = leftEar, rEar = rightEar, tilt = Self.earTilt
-        let munch = SCNAction.customAction(duration: duration) { node, elapsed in
-            guard let rig = node.childNodes.first else { return }
-            let t = elapsed / CGFloat(duration)
-            let lean = sin(min(t * 4, 1) * .pi / 2) * (1 - max(0, t - 0.85) / 0.15)   // ease in, ease out
-            let chew = sin(t * .pi * 2 * 6) * 0.05                                       // six quick bites
-            rig.position = SCNVector3(0, 0, lean * 0.06)
-            rig.eulerAngles = SCNVector3(lean * 0.35 + chew, 0, 0)
-            rig.scale = SCNVector3(1, 1 + chew * 0.4, 1)
-            lEar.eulerAngles = SCNVector3(chew * 2, 0, tilt + chew * 2)
-            rEar.eulerAngles = SCNVector3(chew * 2, 0, -tilt - chew * 2)
-            lPaw.eulerAngles.z = -0.1 * lean
-            rPaw.eulerAngles.z = 0.1 * lean
+        let parts = self.parts
+        let action = SCNAction.customAction(duration: duration) { _, elapsed in pose(elapsed).apply(parts) }
+        if loop {
+            runAction(.repeatForever(action), forKey: key)
+            return
         }
-        runAction(munch, forKey: "dance") { [weak self] in
+        runAction(action, forKey: key) { [weak self] in
             onMain {
-                guard let self, generation == self.danceGeneration else { return }
-                self.startIdle()
-            }
-        }
-    }
-
-    /// Body motion for a run of `hops` hops over `duration`: lean forward, stretch in the air,
-    /// squash on landing, ears folded back. The caller moves the rabbit itself (see `RabbitTroupeNode`).
-    public func performRunGait(duration: TimeInterval, hops: Int) {
-        danceGeneration += 1
-        removeAction(forKey: "idle")
-        removeAction(forKey: "dance")
-        let lPaw = leftPaw, rPaw = rightPaw, lEar = leftEar, rEar = rightEar, tilt = Self.earTilt
-        let gait = SCNAction.customAction(duration: duration) { node, elapsed in
-            guard let rig = node.childNodes.first else { return }
-            let t = elapsed / CGFloat(duration)
-            let cycle = t * CGFloat(hops)
-            let phase = cycle - floor(cycle)
-            let air = sin(phase * .pi)                         // 0 on the ground, 1 mid-hop
-            let landing: CGFloat = phase < 0.15 || phase > 0.9 ? 0.12 : 0
-            rig.position = SCNVector3(0, 0, 0)
-            rig.eulerAngles = SCNVector3(0.3 - air * 0.15, 0, 0)  // lean into the run
-            let stretch = air * 0.1 - landing
-            rig.scale = SCNVector3(1 - stretch * 0.5, 1 + stretch, 1 - stretch * 0.5)
-            lEar.eulerAngles = SCNVector3(-0.6 - air * 0.4, 0, tilt * 0.5)
-            rEar.eulerAngles = SCNVector3(-0.6 - air * 0.4, 0, -tilt * 0.5)
-            lPaw.eulerAngles.z = -0.35 - air * 0.5
-            rPaw.eulerAngles.z = 0.35 + air * 0.5
-        }
-        runAction(gait, forKey: "dance")
-    }
-
-    /// Plays `dance` for `duration` seconds (interrupting any dance in progress), returns to idling,
-    /// then calls `completion` on the main queue.
-    public func perform(_ dance: Dance, duration: TimeInterval = 1.8, completion: (() -> Void)? = nil) {
-        danceGeneration += 1
-        let generation = danceGeneration
-        removeAction(forKey: "idle")
-        removeAction(forKey: "dance")
-        let lPaw = leftPaw, rPaw = rightPaw, lEar = leftEar, rEar = rightEar, tilt = Self.earTilt
-        let action = SCNAction.customAction(duration: duration) { node, elapsed in
-            guard let rig = node.childNodes.first else { return }
-            let t = elapsed / CGFloat(duration)           // 0…1
-            let beat = t * 4                              // four beats per dance
-            let phase = beat - floor(beat)                // 0…1 within a beat
-            let hop = sin(phase * .pi)                    // 0…1…0 each beat
-            var y: CGFloat = 0, yaw: CGFloat = 0, roll: CGFloat = 0, squash: CGFloat = 0
-            var pawSwing = sin(beat * .pi * 2) * 0.6
-            var earFlop = sin(beat * .pi * 2) * 0.25
-
-            switch dance {
-            case .binky:
-                y = hop * 0.35
-                squash = (phase < 0.12 || phase > 0.88) ? 0.15 : -0.07 * hop
-                earFlop = -hop * 0.45                     // ears trail behind the jump
-            case .spin:
-                y = hop * 0.22
-                yaw = t * .pi * 2
-                pawSwing = 1.3
-            case .sway:
-                roll = sin(beat * .pi) * 0.3
-                y = abs(sin(beat * .pi)) * 0.06
-                pawSwing = sin(beat * .pi * 2) * 1.2
-                earFlop = -roll
-            case .wiggle:
-                yaw = sin(t * .pi * 16) * 0.35
-                pawSwing = sin(t * .pi * 16) * 0.9
-                earFlop = sin(t * .pi * 16) * 0.3
-                if t > 0.7 {
-                    let jump = (t - 0.7) / 0.3
-                    y = sin(jump * .pi) * 0.5
-                    yaw = jump * .pi * 2
-                }
-            }
-
-            rig.position = SCNVector3(0, y, 0)
-            rig.eulerAngles = SCNVector3(0, yaw, roll)
-            rig.scale = SCNVector3(1 + squash * 0.6, 1 - squash, 1 + squash * 0.6)
-            lPaw.eulerAngles.z = -0.35 - pawSwing
-            rPaw.eulerAngles.z = 0.35 + pawSwing
-            lEar.eulerAngles = SCNVector3(0, 0, tilt - earFlop)
-            rEar.eulerAngles = SCNVector3(0, 0, -tilt + earFlop)
-        }
-        runAction(action, forKey: "dance") { [weak self] in
-            onMain {
-                guard let self, generation == self.danceGeneration else { return }
+                guard let self, gen == self.generation else { return }
                 self.startIdle()
                 completion?()
             }
         }
     }
+
+
+    // MARK: Behaviors
+
+    /// Resting loop: breathing, sniffing, ears swiveling on their own, the odd glance, groom and sit-up.
+    public func startIdle() {
+        let phase = idlePhase
+        let period: CGFloat = 9
+        animate("idle", duration: TimeInterval(period), loop: true) { elapsed in
+            let t = (elapsed + phase).truncatingRemainder(dividingBy: period)
+            var pose = Pose()
+            pose.squash = sin(t * .pi * 2 / 1.2) * 0.012
+            pose.nose = sniff(t)
+            pose.earSwivelL = sin(t * 1.1) * 0.3
+            pose.earSwivelR = sin(t * 0.8 + 1.7) * 0.3
+            pose.headYaw = sin(t * .pi * 2 / period) * 0.35
+            // Quick groom: head dips and bobs.
+            let groom = window(t, 1.2, 2.3, ramp: 0.2)
+            pose.headPitch = groom * (0.45 + sin(t * .pi * 8) * 0.08)
+            pose.headRoll = groom * 0.2
+            // Periscope: sit up on the hind legs, paws tucked, ears up, look around.
+            let up = window(t, 5.0, 6.8, ramp: 0.3)
+            pose.torso = -0.85 * up
+            pose.frontL = -0.9 * up
+            pose.frontR = -0.9 * up
+            pose.earPitch = 0.2 * up
+            pose.headYaw += up * sin(t * 2.5) * 0.4
+            return pose
+        }
+    }
+
+    /// Head down, nibbling fast, nose going, ears relaxed back. Returns to idle afterwards.
+    public func performEat(duration: TimeInterval = 1.5) {
+        let d = CGFloat(duration)
+        animate("dance", duration: duration) { t in
+            let lean = window(t / d, 0, 1, ramp: 0.12)
+            var pose = Pose()
+            pose.torso = 0.18 * lean
+            pose.headPitch = lean * (0.45 + sin(t * .pi * 2 * 6) * 0.06)
+            pose.nose = lean * abs(sin(t * .pi * 12)) * 0.3
+            pose.earPitch = -0.35 * lean
+            pose.squash = 0.04 * lean
+            return pose
+        }
+    }
+
+    /// Riding pose for `duration`: crouched low and holding on, ears laid back, bouncing with the trot.
+    public func performRide(duration: TimeInterval) {
+        animate("dance", duration: duration) { t in
+            let bounce = abs(sin(t * .pi * 3.3))
+            var pose = Pose()
+            pose.lift = bounce * 0.035
+            pose.squash = 0.06 - bounce * 0.04
+            pose.torso = 0.12
+            pose.headPitch = -0.1
+            pose.earPitch = -0.9 + sin(t * .pi * 9) * 0.12
+            pose.frontL = 0.25; pose.frontR = 0.25
+            return pose
+        }
+    }
+
+    /// Real rabbit hopping for `hops` hops over `duration`, in sync with the caller's arcs (one arc per hop):
+    /// hind legs push off, the body stretches in flight, front paws land first, then the hind feet swing in ahead.
+    public func performRunGait(duration: TimeInterval, hops: Int) {
+        let d = CGFloat(duration)
+        animate("dance", duration: duration) { t in
+            let cycle = t / d * CGFloat(hops)
+            let q = cycle - floor(cycle)   // 0 takeoff → 0.5 apex → 1 landing
+            var pose = Pose()
+            pose.earPitch = -0.95
+            pose.nose = 0.1
+            func lerp(_ a: CGFloat, _ b: CGFloat, _ s: CGFloat) -> CGFloat { a + (b - a) * smooth(s) }
+            if q < 0.18 {            // push-off: hind legs drive back, front lifts
+                let s = q / 0.18
+                pose.hindL = lerp(-0.6, 1.1, s); pose.hindR = pose.hindL
+                pose.frontL = lerp(0.3, -0.4, s); pose.frontR = pose.frontL
+                pose.torso = lerp(0.1, -0.3, s)
+                pose.squash = lerp(0.1, -0.12, s)
+            } else if q < 0.6 {      // flight: stretched out, front paws reaching
+                let s = (q - 0.18) / 0.42
+                pose.hindL = lerp(1.1, 0.5, s); pose.hindR = pose.hindL
+                pose.frontL = lerp(-0.4, -1.0, s); pose.frontR = pose.frontL - 0.1
+                pose.torso = lerp(-0.3, 0.05, s)
+                pose.squash = -0.12
+            } else if q < 0.85 {     // descent: front paws reach down, hind legs swing forward under the body
+                let s = (q - 0.6) / 0.25
+                pose.hindL = lerp(0.5, -0.8, s); pose.hindR = pose.hindL
+                pose.frontL = lerp(-1.0, -0.3, s); pose.frontR = pose.frontL
+                pose.torso = lerp(0.05, 0.3, s)
+                pose.squash = lerp(-0.12, 0, s)
+            } else {                 // landing: front paws plant, hind feet land ahead, body gathers
+                let s = (q - 0.85) / 0.15
+                pose.hindL = lerp(-0.8, -0.6, s); pose.hindR = pose.hindL
+                pose.frontL = lerp(-0.3, 0.3, s); pose.frontR = pose.frontL
+                pose.torso = lerp(0.3, 0.1, s)
+                pose.squash = lerp(0, 0.1, s)
+            }
+            return pose
+        }
+    }
+
+    /// Plays a celebration for `duration` seconds (interrupting whatever is going on), then idles.
+    public func perform(_ dance: Dance, duration: TimeInterval = 1.8, completion: (() -> Void)? = nil) {
+        let d = CGFloat(duration)
+        animate("dance", duration: duration, completion: completion) { t in
+            let u = t / d
+            var pose = Pose()
+            pose.nose = sniff(t)
+            switch dance {
+            case .binky:
+                // Two joyful leaps: twist the body one way and the head the other, kick out the hind legs.
+                for (a, b, height, dir) in [(0.08, 0.55, 0.38, 1.0), (0.6, 0.95, 0.22, -1.0)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
+                    guard u >= a && u <= b else { continue }
+                    let s = (u - a) / (b - a)
+                    let air = sin(s * .pi)
+                    pose.lift = air * height
+                    pose.yaw = dir * sin(s * .pi) * 0.7
+                    pose.headYaw = -dir * sin(s * .pi) * 0.5
+                    pose.roll = dir * sin(s * .pi * 2) * 0.15
+                    pose.hindL = air * 1.0; pose.hindR = air * 0.6
+                    pose.frontL = -air * 0.5; pose.frontR = -air * 0.5
+                    pose.earPitch = -air * 0.5
+                    pose.squash = s < 0.1 || s > 0.9 ? 0.1 : -0.08 * air
+                }
+            case .circle:
+                // Little hops turning a full circle.
+                let hop = (u * 5).truncatingRemainder(dividingBy: 1)
+                let air = sin(hop * .pi)
+                pose.yaw = u * .pi * 2
+                pose.lift = air * 0.12
+                pose.hindL = air * 0.7; pose.hindR = pose.hindL
+                pose.frontL = -air * 0.4; pose.frontR = pose.frontL
+                pose.torso = -air * 0.15
+                pose.earPitch = -air * 0.3
+            case .periscope:
+                // Sit up tall and look around.
+                let up = window(u, 0, 1, ramp: 0.18)
+                pose.torso = -0.95 * up
+                pose.frontL = -0.9 * up; pose.frontR = -0.9 * up
+                pose.headYaw = up * sin(u * .pi * 4) * 0.6
+                pose.earPitch = 0.25 * up
+                pose.earSwivelL = up * sin(u * .pi * 6) * 0.4
+                pose.earSwivelR = -pose.earSwivelL
+            case .thump:
+                // Two hind-foot thumps, ears straight up, then an ear-shake.
+                let alert = window(u, 0, 0.7, ramp: 0.1)
+                pose.earPitch = 0.3 * alert
+                for beat: CGFloat in [0.2, 0.42] where abs(u - beat) < 0.06 {
+                    let k = 1 - abs(u - beat) / 0.06
+                    pose.hindL = k * 0.9; pose.hindR = k * 0.9
+                    pose.lift = k * 0.05
+                    pose.squash = -k * 0.05
+                }
+                let shake = window(u, 0.7, 1, ramp: 0.05)
+                pose.headRoll = shake * sin(u * .pi * 40) * 0.35
+                pose.earSwivelL = shake * sin(u * .pi * 40) * 0.5
+                pose.earSwivelR = pose.earSwivelL
+            }
+            return pose
+        }
+    }
 }
 
-/// A group of dancers that stays around the board, always facing the viewer.
+/// A group of rabbits that live around the board frame, resting side-on like real rabbits.
 /// They idle between moves; call `dance()` to make all of them dance.
 public final class RabbitTroupeNode: SCNNode {
     /// Builds dancer number `index`. Swap this to use your own models; non-rabbit dancers just hop.
+    /// Uses an imported rabbit model when one is installed (see `ModelLibrary`), otherwise the built-in rabbit.
     public static var makeDancer: (Int) -> SCNNode = { index in
-        RabbitNode(fur: RabbitNode.furColors[index % RabbitNode.furColors.count])
+        ModelRabbitNode() ?? RabbitNode(fur: RabbitNode.furColors[index % RabbitNode.furColors.count])
     }
 
     public private(set) var dancers: [SCNNode] = []
@@ -255,13 +369,23 @@ public final class RabbitTroupeNode: SCNNode {
 
     /// Positions of other creatures (e.g. wolves) that rabbits should not pick as destinations.
     public var obstacles: () -> [SCNVector3] = { [] }
+    /// Wolves that a well-fed rabbit can ride (set by `WolfPackNode`).
+    public weak var wolves: WolfPackNode?
+
+    private let dancerScale = max(1, BoardNode.scaleFactor * 0.9) * 1.15  // stay visible on bigger boards
 
     private var running = Set<ObjectIdentifier>()
-    private let faceViewer: SCNBillboardConstraint = {
-        let face = SCNBillboardConstraint()
-        face.freeAxes = .Y   // rotate only around Y so dancers stay upright
-        return face
-    }()
+    /// A natural resting direction for a spot on the frame: roughly side-on to the default view,
+    /// facing along the edge (or inward on the side edges), with a little random variation.
+    private static func restingYaw(at p: SCNVector3) -> CGFloat {
+        let base: CGFloat
+        switch FrameTrack.edge(of: p) {
+        case .near, .far: base = Bool.random() ? .pi / 2 : -.pi / 2
+        case .left: base = .pi / 2
+        case .right: base = -.pi / 2
+        }
+        return base + CGFloat.random(in: -0.45...0.45)
+    }
 
     /// - Parameters:
     ///   - count: number of dancers (ignored when `spots` is given).
@@ -271,7 +395,7 @@ public final class RabbitTroupeNode: SCNNode {
         name = "rabbits"
         board.addChildNode(self)
 
-        let size = max(1, BoardNode.scaleFactor * 0.9)  // stay visible on bigger boards
+        let size = dancerScale
         var positions = spots ?? []
         if spots == nil {
             for _ in 0..<count { positions.append(FrameTrack.randomSpot(avoiding: positions)) }
@@ -282,8 +406,7 @@ public final class RabbitTroupeNode: SCNNode {
             let holder = SCNNode()
             holder.position = SCNVector3(spot.x, FrameTrack.groundY, spot.z)
             holder.scale = SCNVector3(size, size, size)
-            // Always face the camera, however the board is turned.
-            holder.constraints = [faceViewer]
+            holder.eulerAngles.y = Self.restingYaw(at: spot)
             dancer.isHidden = true
             holder.addChildNode(dancer)
             addChildNode(holder)
@@ -301,7 +424,7 @@ public final class RabbitTroupeNode: SCNNode {
             dancer.runAction(.sequence([.wait(duration: 0.15 * Double(index)), .unhide()])) {
                 onMain {
                     dancer.popIn(duration: 0.3)
-                    (dancer as? RabbitNode)?.startIdle()
+                    (dancer as? RabbitActor)?.startIdle()
                 }
             }
         }
@@ -312,8 +435,8 @@ public final class RabbitTroupeNode: SCNNode {
         for (index, dancer) in dancers.enumerated() where !dancer.isHidden && !isRunning(dancer) {
             let delay = 0.06 * Double(index)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if let rabbit = dancer as? RabbitNode {
-                    rabbit.perform(RabbitNode.Dance.allCases.randomElement()!, duration: duration)
+                if let rabbit = dancer as? RabbitActor {
+                    rabbit.perform(RabbitNode.Dance.allCases.randomElement()!, duration: duration, completion: nil)
                 } else {
                     let hop = SCNAction.sequence([.moveBy(x: 0, y: 0.3, z: 0, duration: 0.2),
                                                   .moveBy(x: 0, y: -0.3, z: 0, duration: 0.2)])
@@ -390,15 +513,14 @@ public final class RabbitTroupeNode: SCNNode {
             let air = sin((cycle - floor(cycle)) * .pi)
             let side = sin(t * .pi) * veer
             node.position = SCNVector3(start.x + dx * t + right.x * side,
-                                       start.y + air * hopHeight,
+                                       start.y + (end.y - start.y) * t + air * hopHeight,
                                        start.z + dz * t + right.z * side)
         }
 
         holder.runAction(.sequence([.wait(duration: delay), .run { _ in
             onMain {
-                holder.constraints = nil
-                holder.eulerAngles = SCNVector3(0, atan2(dx, dz), 0)   // face the direction of travel
-                (holder.childNodes.first as? RabbitNode)?.performRunGait(duration: duration, hops: hops)
+                                holder.eulerAngles = SCNVector3(0, atan2(dx, dz), 0)   // face the direction of travel
+                (holder.childNodes.first as? RabbitActor)?.performRunGait(duration: duration, hops: hops)
             }
         }, move])) { [weak self] in
             onMain {
@@ -411,9 +533,11 @@ public final class RabbitTroupeNode: SCNNode {
 
     /// Returns a rabbit to resting: facing the camera, idling and available again.
     func settle(_ holder: SCNNode) {
-        holder.constraints = [faceViewer]
+        // Turn to a natural resting direction instead of snapping.
+        holder.runAction(.rotateTo(x: 0, y: Self.restingYaw(at: holder.position), z: 0,
+                                   duration: 0.4, usesShortestUnitArc: true))
         running.remove(ObjectIdentifier(holder))
-        (holder.childNodes.first as? RabbitNode)?.startIdle()
+        (holder.childNodes.first as? RabbitActor)?.startIdle()
     }
 
     /// The nearest resting rabbit hops next to `carrot`, eats it, then settles. Returns false if no rabbit is free.
@@ -433,9 +557,60 @@ public final class RabbitTroupeNode: SCNNode {
         run(holder, to: stand) { [weak self] holder in
             holder.eulerAngles = SCNVector3(0, atan2(spot.x - holder.position.x, spot.z - holder.position.z), 0)
             let duration: TimeInterval = 1.5
-            (holder.childNodes.first as? RabbitNode)?.performEat(duration: duration)
-            carrot.beEaten(duration: duration) { self?.settle(holder) }
+            (holder.childNodes.first as? RabbitActor)?.performEat(duration: duration)
+            carrot.beEaten(duration: duration) { self?.rideAfterMeal(holder) }
         }
         return true
     }
+
+    // MARK: Riding wolves
+
+    /// A well-fed rabbit hops onto the nearest free wolf's back for a ride. Without a free wolf it just settles.
+    private func rideAfterMeal(_ holder: SCNNode) {
+        guard let pack = wolves, let wolf = pack.reserveNearestWolf(to: holder.position) else {
+            settle(holder)
+            return
+        }
+        let saddle = convertPosition(wolf.saddle.worldPosition, from: nil)
+        run(holder, to: saddle) { [weak self] holder in
+            self?.mount(holder, on: wolf)
+        }
+    }
+
+    private func mount(_ holder: SCNNode, on wolf: WolfActor) {
+        guard let pack = wolves else { settle(holder); return }
+                wolf.saddle.addChildNode(holder)            // ride along with the wolf's trot
+        holder.position = SCNVector3Zero
+        holder.eulerAngles = SCNVector3Zero          // face where the wolf faces
+        // Keep the rabbit's normal size: cancel out whatever scale the wolf (and its saddle) carries.
+        let saddleScale = max(hypot3(wolf.saddle.convertVector(SCNVector3(1, 0, 0), to: self)), 0.0001)
+        let s = dancerScale / saddleScale
+        holder.scale = SCNVector3(s, s, s)
+        let duration = pack.ride(wolf) { [weak self] in self?.dismount(holder, from: wolf) }
+        (holder.childNodes.first as? RabbitActor)?.performRide(duration: duration + 0.2)
+    }
+
+    private func dismount(_ holder: SCNNode, from wolf: WolfActor) {
+        let world = holder.worldPosition
+        let wolfSpot = wolf.parent?.position ?? convertPosition(world, from: nil)
+        addChildNode(holder)                          // back into the troupe
+        holder.position = convertPosition(world, from: nil)
+        holder.scale = SCNVector3(dancerScale, dancerScale, dancerScale)
+        holder.eulerAngles = SCNVector3(0, wolf.parent?.eulerAngles.y ?? 0, 0)
+        wolves?.release(wolf)
+
+        // Hop off to a nearby free spot along the frame, whichever side has more room.
+        let s = FrameTrack.arcLength(of: wolfSpot)
+        let gap = 1.6 * BoardNode.scaleFactor
+        let others = dancers.compactMap(\.parent).filter { $0 !== holder && $0.parent === self }.map(\.position) + obstacles()
+        let options = [FrameTrack.point(atArcLength: s + gap), FrameTrack.point(atArcLength: s - gap)]
+        let landing = options.max { a, b in
+            (others.map { hypot($0.x - a.x, $0.z - a.z) }.min() ?? .infinity)
+                < (others.map { hypot($0.x - b.x, $0.z - b.z) }.min() ?? .infinity)
+        }!
+        run(holder, to: landing)
+    }
 }
+
+/// Length of a vector.
+private func hypot3(_ v: SCNVector3) -> CGFloat { sqrt(v.x * v.x + v.y * v.y + v.z * v.z) }

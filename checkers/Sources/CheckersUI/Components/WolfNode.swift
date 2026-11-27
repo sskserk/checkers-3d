@@ -1,6 +1,7 @@
 import SceneKit
 
-/// A cartoon wolf built from primitives, with idle, walk and head-nudge animations.
+/// A cartoon wolf built from primitives that moves like a real one: jointed legs (elbows in front,
+/// hocks behind), a diagonal trot with planted paws, and an idle of sniffing, looking and ear flicks.
 /// Front faces +z; the origin is between its feet. About 0.8 units tall and 1 unit long.
 public final class WolfNode: SCNNode {
     public static let furColors: [PlatformColor] = [.hex(0x7A808A), .hex(0x5A6069), .hex(0x8E8578)]
@@ -8,7 +9,15 @@ public final class WolfNode: SCNNode {
     private let rig = SCNNode()
     private let head = SCNNode()
     private let tail = SCNNode()
-    private var legs: [SCNNode] = []   // front-left, front-right, back-left, back-right
+    /// Spot on the wolf's back where a rider sits (moves with the trot).
+    public let saddle = SCNNode()
+    private var legs: [SCNNode] = []     // hip/shoulder joints: front-left, front-right, hind-left, hind-right
+    private var joints: [SCNNode] = []   // elbows (front) and hocks (hind), same order
+    private var ears: [SCNNode] = []
+    /// Rest angles giving the hind legs their bent, springy shape.
+    private static let restHip: [CGFloat] = [0, 0, -0.3, -0.3]
+    private static let restJoint: [CGFloat] = [0, 0, 0.55, 0.55]
+    private static let legLength: CGFloat = 0.38
     private let idlePhase = CGFloat.random(in: 0..<6)
 
     public init(fur: PlatformColor = WolfNode.furColors.randomElement()!) {
@@ -46,14 +55,20 @@ public final class WolfNode: SCNNode {
         part(SCNSphere(radius: 0.22), coat, SCNVector3(0, 0.44, 0), scale: SCNVector3(0.85, 0.8, 1.55), in: rig)
         part(SCNSphere(radius: 0.15), pale, SCNVector3(0, 0.42, 0.24), scale: SCNVector3(1, 1.1, 0.7), in: rig)
 
-        // Legs (pivot at hip/shoulder so they can swing)
-        for (x, z) in [(-0.1, 0.22), (0.1, 0.22), (-0.1, -0.2), (0.1, -0.2)] as [(CGFloat, CGFloat)] {
+        // Two-part legs: upper leg from the shoulder/hip, lower leg from the elbow/hock, then the paw.
+        for (index, (x, z)) in ([(-0.1, 0.22), (0.1, 0.22), (-0.1, -0.2), (0.1, -0.2)] as [(CGFloat, CGFloat)]).enumerated() {
+            let hind = index >= 2
             let leg = SCNNode()
             leg.position = SCNVector3(x, 0.4, z)
             rig.addChildNode(leg)
-            part(SCNCapsule(capRadius: 0.05, height: 0.4), coat, SCNVector3(0, -0.19, 0), in: leg)
-            part(SCNSphere(radius: 0.055), pale, SCNVector3(0, -0.37, 0.02), scale: SCNVector3(1, 0.6, 1.3), in: leg)
+            part(SCNCapsule(capRadius: hind ? 0.06 : 0.05, height: 0.22), coat, SCNVector3(0, -0.09, 0), in: leg)
+            let joint = SCNNode()
+            joint.position = SCNVector3(0, -0.2, 0)
+            leg.addChildNode(joint)
+            part(SCNCapsule(capRadius: 0.037, height: 0.21), coat, SCNVector3(0, -0.09, 0), in: joint)
+            part(SCNSphere(radius: 0.05), pale, SCNVector3(0, -0.185, 0.025), scale: SCNVector3(1, 0.6, 1.35), in: joint)
             legs.append(leg)
+            joints.append(joint)
         }
 
         // Head (pivot at the neck so it can nudge)
@@ -68,10 +83,14 @@ public final class WolfNode: SCNNode {
             part(SCNSphere(radius: 0.013), dark, SCNVector3(side * 0.065, 0.1, 0.172), in: head)
             let ear = part(SCNPyramid(width: 0.1, height: 0.15, length: 0.05), coat, SCNVector3(side * 0.08, 0.17, 0.0),
                            euler: SCNVector3(0, 0, -side * 0.25), in: head)
+            ears.append(ear)
             part(SCNPyramid(width: 0.055, height: 0.09, length: 0.02), inner, SCNVector3(0, 0.01, 0.02), in: ear)
         }
 
         // Bushy tail (pivot at the rump so it can wag)
+        saddle.position = SCNVector3(0, 0.6, -0.06)
+        rig.addChildNode(saddle)
+
         tail.position = SCNVector3(0, 0.5, -0.32)
         rig.addChildNode(tail)
         let brush = part(SCNCapsule(capRadius: 0.07, height: 0.38), coat, SCNVector3(0, 0, -0.15),
@@ -81,65 +100,106 @@ public final class WolfNode: SCNNode {
 
     // MARK: Animations
 
-    /// Standing loop: breathing, a slow tail wag and the occasional look around.
+    /// Sets hips/shoulders and elbows/hocks relative to the rest pose (positive hip = paw back,
+    /// positive joint = lower leg folds back).
+    private static func pose(legs: [SCNNode], joints: [SCNNode], hip: [CGFloat], joint: [CGFloat]) {
+        for i in 0..<4 {
+            legs[i].eulerAngles = SCNVector3(restHip[i] + hip[i], 0, 0)
+            joints[i].eulerAngles = SCNVector3(restJoint[i] + joint[i], 0, 0)
+        }
+    }
+
+    /// Standing loop: breathing, looking around, sniffing the ground, ear flicks, a slow tail swish
+    /// and small weight shifts.
     public func startIdle() {
         removeAction(forKey: "move")
-        let rig = self.rig, head = self.head, tail = self.tail, legs = self.legs, phase = idlePhase
-        let period: CGFloat = 6
+        let rig = self.rig, head = self.head, tail = self.tail, legs = self.legs, joints = self.joints
+        let ears = self.ears, phase = idlePhase
+        let period: CGFloat = 8
         let idle = SCNAction.customAction(duration: TimeInterval(period)) { _, elapsed in
             let t = (elapsed + phase).truncatingRemainder(dividingBy: period)
-            let breath = sin(t * .pi * 2 / 2) * 0.02
-            rig.position = SCNVector3Zero
-            rig.eulerAngles = SCNVector3Zero
-            rig.scale = SCNVector3(1 + breath * 0.5, 1 + breath, 1)
+            let breath = sin(t * .pi * 2 / 2.2) * 0.015
+            let shift = sin(t * .pi * 2 / period) * 0.03
+            rig.position = SCNVector3(shift * 0.3, 0, 0)
+            rig.eulerAngles = SCNVector3(0, 0, shift)
+            rig.scale = SCNVector3(1 + breath * 0.6, 1 + breath, 1)
+            // Look around, then lower the head to sniff the ground for a moment.
+            let sniffing = window(t, 3.0, 4.8, ramp: 0.35)
             head.position = SCNVector3(0, 0.58, 0.32)
-            head.eulerAngles = SCNVector3(sin(t * .pi * 2 / 3) * 0.06, sin(t * .pi * 2 / period) * 0.45, 0)
-            tail.eulerAngles = SCNVector3(0, sin(t * .pi * 2 / 1.5) * 0.35, 0)
-            legs.forEach { $0.eulerAngles = SCNVector3Zero }
+            head.eulerAngles = SCNVector3(sniffing * (0.75 + sin(t * .pi * 10) * 0.04),
+                                          (1 - sniffing) * sin(t * .pi * 2 / period * 1.5) * 0.5, 0)
+            // Ear flicks at different moments.
+            let flickL = window(t, 1.0, 1.35, ramp: 0.12), flickR = window(t, 6.1, 6.45, ramp: 0.12)
+            if ears.count == 2 {
+                ears[0].eulerAngles = SCNVector3(0, flickL * 0.6, 0.25)
+                ears[1].eulerAngles = SCNVector3(0, -flickR * 0.6, -0.25)
+            }
+            tail.eulerAngles = SCNVector3(0.15, sin(t * .pi * 2 / 2.7) * 0.25, 0)
+            // Lean the shoulders down a bit while sniffing.
+            let crouch = sniffing * 0.18
+            WolfNode.pose(legs: legs, joints: joints, hip: [-crouch, -crouch, 0, 0], joint: [crouch * 2, crouch * 2, 0, 0])
         }
         runAction(.repeatForever(idle), forKey: "idle")
     }
 
-    /// Trotting gait for `duration` seconds; the caller moves the wolf itself.
-    public func performWalkGait(duration: TimeInterval, strides: Int) {
+    /// A real trot for `duration` seconds: diagonal leg pairs move together, each paw stays planted while
+    /// the body passes over it (stride matched to `groundSpeed`, in wolf units per second), lower legs
+    /// fold as they swing forward, and the body bounces twice per stride with a nodding head and swaying tail.
+    public func performWalkGait(duration: TimeInterval, groundSpeed: CGFloat) {
         removeAction(forKey: "idle")
-        let rig = self.rig, head = self.head, tail = self.tail, legs = self.legs
+        let rig = self.rig, head = self.head, tail = self.tail, legs = self.legs, joints = self.joints
+        let ears = self.ears
+        let period: CGFloat = 0.62, stance: CGFloat = 0.5
+        let amplitude = min(0.6, groundSpeed * stance * period / (2 * Self.legLength))
+        // Diagonal pairs: front-left with hind-right, front-right with hind-left.
+        let offsets: [CGFloat] = [0, 0.5, 0.5, 0]
+
+        func leg(_ p: CGFloat) -> (hip: CGFloat, joint: CGFloat) {
+            if p < stance { return (-amplitude + 2 * amplitude * (p / stance), 0) }
+            let q = (p - stance) / (1 - stance)
+            return (amplitude - 2 * amplitude * smooth(q), sin(q * .pi) * 0.9)
+        }
+
         let gait = SCNAction.customAction(duration: duration) { _, elapsed in
-            let t = elapsed / CGFloat(duration)
-            let swing = sin(t * CGFloat(strides) * .pi * 2)
-            rig.position = SCNVector3(0, abs(swing) * 0.04, 0)
-            rig.eulerAngles = SCNVector3Zero
+            let p = (elapsed / period).truncatingRemainder(dividingBy: 1)
+            let poses = offsets.map { leg(($0 + p).truncatingRemainder(dividingBy: 1)) }
+            WolfNode.pose(legs: legs, joints: joints, hip: poses.map(\.hip), joint: poses.map(\.joint))
+            let bounce = cos(p * .pi * 4)
+            rig.position = SCNVector3(0, 0.012 + bounce * 0.012, 0)
+            rig.eulerAngles = SCNVector3(0, 0, sin(p * .pi * 2) * 0.03)
             rig.scale = SCNVector3(1, 1, 1)
             head.position = SCNVector3(0, 0.58, 0.32)
-            head.eulerAngles = SCNVector3(0.15 + swing * 0.04, 0, 0)   // nose down, on the scent
-            tail.eulerAngles = SCNVector3(0.3, swing * 0.2, 0)
-            // Diagonal pairs move together, like a trot.
-            legs[0].eulerAngles.x = swing * 0.5
-            legs[3].eulerAngles.x = swing * 0.5
-            legs[1].eulerAngles.x = -swing * 0.5
-            legs[2].eulerAngles.x = -swing * 0.5
+            head.eulerAngles = SCNVector3(0.12 - bounce * 0.05, sin(p * .pi * 2) * 0.05, 0)
+            if ears.count == 2 {   // ears pricked forward
+                ears[0].eulerAngles = SCNVector3(0.15, 0, 0.25)
+                ears[1].eulerAngles = SCNVector3(0.15, 0, -0.25)
+            }
+            tail.eulerAngles = SCNVector3(0.35, sin(p * .pi * 2) * 0.3, 0)
         }
         runAction(gait, forKey: "move")
     }
 
-    /// Lowers the head and lunges forward. `onContact` fires at the moment of the bump (main queue).
+    /// Crouches, braces the front legs and bumps forward with the head. `onContact` fires at the bump (main queue).
     public func nudge(onContact: @escaping () -> Void, completion: (() -> Void)? = nil) {
         removeAction(forKey: "idle")
-        let rig = self.rig, head = self.head, legs = self.legs
-        let duration: CGFloat = 0.7
+        let rig = self.rig, head = self.head, legs = self.legs, joints = self.joints
+        let duration: CGFloat = 0.8
         var fired = false
         let lunge = SCNAction.customAction(duration: TimeInterval(duration)) { _, elapsed in
             let t = elapsed / duration
-            // Wind up (lean back), then thrust forward with the head down, then recover.
-            let push: CGFloat = t < 0.3 ? -sin(t / 0.3 * .pi / 2) * 0.08
-                : t < 0.5 ? -0.08 + (t - 0.3) / 0.2 * 0.33
-                : 0.25 * (1 - (t - 0.5) / 0.5)
-            rig.position = SCNVector3(0, 0, push)
-            rig.eulerAngles = SCNVector3(max(push, 0) * 0.6, 0, 0)
-            head.position = SCNVector3(0, 0.58, 0.32 + max(push, 0) * 0.5)
-            head.eulerAngles = SCNVector3(0.2 + max(push, 0) * 1.2, 0, 0)
-            legs.forEach { $0.eulerAngles = SCNVector3Zero }
-            if t >= 0.5 && !fired {
+            // Wind up (sink back on the haunches), thrust forward with the head low, then recover.
+            let windUp = window(t, 0, 0.45, ramp: 0.25)
+            let thrust = window(t, 0.35, 1.0, ramp: 0.2) * (t < 0.55 ? smooth((t - 0.35) / 0.2) : 1)
+            let push = -0.06 * windUp + 0.22 * thrust
+            rig.position = SCNVector3(0, -0.03 * windUp, push)
+            rig.eulerAngles = SCNVector3(0.12 * thrust - 0.06 * windUp, 0, 0)
+            head.position = SCNVector3(0, 0.58, 0.32 + 0.1 * thrust)
+            head.eulerAngles = SCNVector3(0.2 + 0.5 * thrust, 0, 0)
+            // Hind legs gather under for the spring; front legs brace forward.
+            WolfNode.pose(legs: legs, joints: joints,
+                          hip: [-0.35 * thrust, -0.3 * thrust, -0.2 * windUp, -0.2 * windUp],
+                          joint: [0.2 * windUp, 0.2 * windUp, 0.35 * windUp, 0.35 * windUp])
+            if t >= 0.55 && !fired {
                 fired = true
                 onMain(onContact)
             }
@@ -159,9 +219,15 @@ public final class WolfPackNode: SCNNode {
     /// Seconds between hunts (randomized within the range). `nil` stops hunting.
     public var huntInterval: ClosedRange<TimeInterval>? = 8...15
     /// Board-space units per second while trotting.
-    public var walkSpeed: CGFloat = 3.2 * BoardNode.scaleFactor / 2
+    public var walkSpeed: CGFloat = 2.4 * BoardNode.scaleFactor / 2
+    private let wolfScale = max(1, BoardNode.scaleFactor * 0.9)
 
-    public private(set) var wolves: [WolfNode] = []
+    public private(set) var wolves: [WolfActor] = []
+
+    /// Uses an imported wolf model when one is installed (see `ModelLibrary`), otherwise the built-in wolf.
+    public static var makeWolf: (Int) -> WolfActor = { index in
+        ModelWolfNode() ?? WolfNode(fur: WolfNode.furColors[index % WolfNode.furColors.count])
+    }
     private weak var troupe: RabbitTroupeNode?
     private var busy = Set<ObjectIdentifier>()
     public init(board: BoardNode, rabbits: RabbitTroupeNode, count: Int = 2) {
@@ -175,7 +241,7 @@ public final class WolfPackNode: SCNNode {
         for index in 0..<count {
             let spot = FrameTrack.randomSpot(avoiding: taken)
             taken.append(spot)
-            let wolf = WolfNode(fur: WolfNode.furColors[index % WolfNode.furColors.count])
+            let wolf = Self.makeWolf(index)
             let holder = SCNNode()
             holder.position = spot
             holder.scale = SCNVector3(size, size, size)
@@ -188,6 +254,7 @@ public final class WolfPackNode: SCNNode {
         }
         // Rabbits shouldn't flee onto a wolf.
         rabbits.obstacles = { [weak self] in self?.wolves.compactMap(\.parent).map(\.position) ?? [] }
+        rabbits.wolves = self
     }
 
     @available(*, unavailable)
@@ -248,7 +315,38 @@ public final class WolfPackNode: SCNNode {
         }
     }
 
-    private func walk(_ holder: SCNNode, wolf: WolfNode, along points: [SCNVector3], completion: @escaping () -> Void) {
+    // MARK: Giving rides
+
+    /// Reserves the free wolf nearest to `point` (it stops hunting until `release(_:)`).
+    func reserveNearestWolf(to point: SCNVector3) -> WolfActor? {
+        let free = wolves.filter { !$0.isHidden && !busy.contains(ObjectIdentifier($0)) && $0.parent != nil }
+        guard let wolf = free.min(by: {
+            hypot($0.parent!.position.x - point.x, $0.parent!.position.z - point.z)
+                < hypot($1.parent!.position.x - point.x, $1.parent!.position.z - point.z)
+        }) else { return nil }
+        busy.insert(ObjectIdentifier(wolf))
+        return wolf
+    }
+
+    func release(_ wolf: WolfActor) {
+        busy.remove(ObjectIdentifier(wolf))
+    }
+
+    /// Trots a reserved wolf a good stretch along the frame (with whoever is on its back).
+    /// Returns the trip's duration; `completion` fires on arrival (main queue).
+    @discardableResult
+    func ride(_ wolf: WolfActor, completion: @escaping () -> Void) -> TimeInterval {
+        guard let holder = wolf.parent else { completion(); return 0 }
+        let distance = FrameTrack.perimeter * CGFloat.random(in: 0.3...0.5) * (Bool.random() ? 1 : -1)
+        let path = FrameTrack.path(from: FrameTrack.arcLength(of: holder.position), delta: distance)
+        return walk(holder, wolf: wolf, along: path) {
+            wolf.startIdle()
+            completion()
+        }
+    }
+
+    @discardableResult
+    private func walk(_ holder: SCNNode, wolf: WolfActor, along points: [SCNVector3], completion: @escaping () -> Void) -> TimeInterval {
         var start = holder.position
         var legs: [SCNAction] = []
         var total: CGFloat = 0
@@ -266,9 +364,10 @@ public final class WolfPackNode: SCNNode {
             })
             start = end
         }
-        guard !legs.isEmpty else { return completion() }
+        guard !legs.isEmpty else { completion(); return 0 }
         let duration = TimeInterval(total / walkSpeed)
-        wolf.performWalkGait(duration: duration, strides: max(2, Int(total / 0.9)))
+        wolf.performWalkGait(duration: duration, groundSpeed: walkSpeed / wolfScale)
         holder.runAction(.sequence(legs)) { onMain(completion) }
+        return duration
     }
 }
